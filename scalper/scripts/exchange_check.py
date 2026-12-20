@@ -1,106 +1,131 @@
-"""Проверка счёта и всех типов ордеров на бирже (testnet или боевой — по .env).
+"""Проверка подключения к выбранной бирже перед запуском портфеля.
 
-  python -m scripts.exchange_check            только чтение + лимитка вдали от рынка с отменой
-  python -m scripts.exchange_check --trade    + сделка минимальным лотом: вход, биржевой SL, TP, закрытие
+  python scripts/exchange_check.py --exchange bingx
+  python scripts/exchange_check.py --exchange binance
+
+Без ключей выполняется только публичная часть (время, инструменты, минимальные лоты под депозит).
+С ключами: баланс, позиции, режим позиций, плечо и — только в DEMO_MODE — пробный лимитный ордер
+далеко от рынка с немедленной отменой.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
-import logging
 import sys
 import time
+from pathlib import Path
 
-import aiohttp
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from config.settings import Settings, load_params
-from core.exchange.base import Instrument
-from core.exchange.binance_broker import BinanceBroker
-from core.exchange.binance_rest import BinanceRest
+from config.settings import Settings, load_params          # noqa: E402
+from core.exchange.client import ExchangeError, make_client  # noqa: E402
+from portfolio.allocator import min_order_notional           # noqa: E402
+
+OK, BAD, SKIP, WARN = "[ OK ]", "[FAIL]", "[ -- ]", "[WARN]"
 
 
-async def main(trade: bool) -> int:
-    s, p = Settings(), load_params()
-    s.mode = "exchange"
-    s.validate_mode()
-    sym = p.symbols[0]
-    print(f"Среда: {'TESTNET' if s.testnet else 'БОЕВОЙ СЧЁТ'} | {s.rest_base} | {sym}")
-    rest = BinanceRest(s.rest_base, s.binance_api_key, s.binance_api_secret)
-    await rest.start()
-    fills, ends = [], []
-    ok = True
-
-    def step(name, good, detail=""):
-        nonlocal ok
-        ok &= bool(good)
-        print(f"[{'OK' if good else 'FAIL'}] {name} {detail}")
-
+async def run(a) -> int:
+    settings, params = Settings(), load_params(a.params)
+    cfg = params.portfolio
+    exchange = a.exchange or settings.exchange
+    client = make_client(settings, exchange)
+    deposit = a.deposit or cfg.start_equity
+    failed = 0
+    print(f"Биржа: {exchange} | DEMO_MODE={settings.demo_mode} "
+          f"({'демо-счёт' if settings.demo_mode else 'БОЕВОЙ СЧЁТ'}) | ключи: {'есть' if client.has_keys else 'нет'}\n")
+    await client.start()
     try:
-        info = await rest.exchange_info()
-        inst = Instrument.from_exchange_info(next(x for x in info["symbols"] if x["symbol"] == sym))
-        broker = BinanceBroker(rest, s.ws_base, {sym: inst}, leverage=p.risk.leverage, margin_mode=p.risk.margin_mode)
-
-        async def on_fill(f):
-            fills.append(f)
-
-        async def on_end(cid, status):
-            ends.append((cid, status))
-
-        broker.subscribe(sym, on_fill, on_end)
-        await broker.start()
-        step("подпись, плечо, маржа, user stream", broker.user_connected)
-        step("комиссии счёта", broker.maker_fee is not None, f"maker={broker.maker_fee} taker={broker.taker_fee}")
-        eq = await broker.equity()
-        step("equity", eq > 0, f"{eq:.2f} USDT")
-        t = await rest.request("GET", "/fapi/v1/ticker/bookTicker", {"symbol": sym})
-        bid, ask = float(t["bidPrice"]), float(t["askPrice"])
-        qty = max(inst.ceil_qty(inst.min_notional / bid * 1.05), inst.min_qty)
-        tag = str(int(time.time()))[-6:]
-
         t0 = time.time()
-        await broker.place_limit(sym, "BUY", qty, inst.floor_price(bid * 0.97), f"e{tag}-1", post_only=True)
+        srv = await client.server_time()
         rtt = (time.time() - t0) * 1000
-        reg, _ = await broker.open_orders(sym)
-        step("Post-Only лимитка принята", any(o["clientOrderId"] == f"e{tag}-1" for o in reg), f"RTT {rtt:.0f} мс")
-        await broker.cancel(sym, f"e{tag}-1")
-        await asyncio.sleep(1)
-        step("отмена + событие в user stream", (f"e{tag}-1", "CANCELED") in ends)
+        print(f"{OK} Сервер доступен: RTT {rtt:.0f} мс, расхождение часов {srv - time.time() * 1000:+.0f} мс")
 
-        if trade:
-            await broker.place_market(sym, "BUY", qty, f"e{tag}-2")
-            await asyncio.sleep(1.5)
-            step("market-вход, исполнение в user stream", any(f.cid == f"e{tag}-2" for f in fills),
-                 f"позиция {await broker.position(sym)}")
-            px = fills[-1].price if fills else ask
-            await broker.place_stop(sym, "SELL", inst.floor_price(px * 0.98), f"s{tag}-3")
-            reg, algo = await broker.open_orders(sym)
-            step("биржевой STOP_MARKET closePosition", len(reg) + len(algo) >= 1, f"обычных={len(reg)} algo={len(algo)}")
-            await broker.place_limit(sym, "SELL", qty, inst.ceil_price(px * 1.02), f"t{tag}-4", post_only=True, reduce_only=True)
-            try:
-                await broker.place_trailing(sym, "SELL", qty, inst.ceil_price(px * 1.01), 0.1, f"r{tag}-5")
-                step("TRAILING_STOP_MARKET", True)
-            except Exception as e:
-                step("TRAILING_STOP_MARKET", False, str(e))
-            reg, algo = await broker.open_orders(sym)
-            print(f"     открытые ордера: обычных={len(reg)} algo={len(algo)}")
-            await broker.cancel_all(sym)
-            reg, algo = await broker.open_orders(sym)
-            step("cancel_all снял все ордера", not reg and not algo)
-            await broker.place_market(sym, "SELL", qty, f"x{tag}-6", reduce_only=True)
-            await asyncio.sleep(1.5)
-            step("позиция закрыта", abs(await broker.position(sym)) == 0,
-                 f"комиссии {sum(f.fee for f in fills):.5f} USDT")
-        await broker.stop()
-    except (aiohttp.ClientError, Exception) as e:
-        step("исключение", False, repr(e))
+        ins = await client.instruments(cfg.universe)
+        missing = [s for s in cfg.universe if s not in ins]
+        print(f"{BAD if missing else OK} Инструменты портфеля: {len(ins)} из {len(cfg.universe)}"
+              + (f"; нет на бирже: {', '.join(missing)}" if missing else ""))
+        failed += bool(missing)
+
+        slot = cfg.slot_weight * deposit
+        print(f"\nМинимальные лоты под депозит {deposit:.0f} USDT (слот при полном плече {cfg.gross_leverage}x: {slot:.1f} USDT):")
+        print(f"  {'инструмент':10}{'цена':>12}{'шаг лота':>10}{'мин. ордер, USDT':>18}{'шаг, USDT':>11}   проходит при позиции")
+        too_big = []
+        for s, i in ins.items():
+            bid, ask = await client.top(s)
+            mid = (bid + ask) / 2
+            need = min_order_notional(i, mid)
+            floor_lot = max(i.min_qty, i.ceil_qty(need / mid)) * mid
+            if floor_lot > slot:
+                too_big.append(s)
+            print(f"  {s:10}{mid:>12.6g}{i.step:>10g}{floor_lot:>18.2f}{i.step * mid:>11.2f}   >= {floor_lot:.2f} USDT"
+                  + ("   <-- больше слота, торговаться не будет" if floor_lot > slot else ""))
+        print(f"{OK if not too_big else WARN} minNotional: " + ("все инструменты проходят в полный слот" if not too_big else
+              f"не проходят даже в полный слот: {', '.join(too_big)} (бот их пропустит)"))
+        if cfg.target_vol:
+            print(f"       Потолок волатильности {cfg.target_vol * 100:.0f}% сжимает позиции обычно до 3-15 USDT: инструменты "
+                  "с минимальным ордером выше этого будут пропускаться (в журнале: «ниже минимума биржи»).")
+
+        k = await client.klines(cfg.universe[0], "1d", 5)
+        f = await client.funding_history(cfg.universe[0], 5)
+        print(f"{OK} Рыночные данные: дневных свечей {len(k)}, записей финансирования {len(f)} "
+              f"(последняя ставка {f[-1][1] * 100:+.4f}%)")
+
+        if not client.has_keys:
+            print(f"\n{SKIP} Ключей нет: проверка счёта и ордеров пропущена. Заполните .env и повторите.")
+            return failed
+        acct = await client.account()
+        print(f"\n{OK} Баланс: капитал {acct.equity:.2f} USDT, свободно {acct.available:.2f}, в марже {acct.used_margin:.2f}")
+        if acct.equity < deposit * 0.5:
+            print(f"{BAD} Капитал меньше половины расчётного депозита {deposit:.0f} USDT — пополните счёт или измените "
+                  "portfolio.start_equity")
+            failed += 1
+        pos = await client.positions()
+        print(f"{OK} Открытых позиций: {len(pos)}" + "".join(
+            f"\n       {p.symbol} {p.qty:+g} @ {p.entry_price:g}, ликвидация {p.liq_price or '—'}" for p in pos.values()))
+        warns = await client.setup(list(ins), cfg.exchange_leverage, cfg.margin_mode)
+        print(f"{OK if not warns else BAD} Режим One-way, маржа {cfg.margin_mode}, плечо {cfg.exchange_leverage}x"
+              + "".join(f"\n       {w}" for w in warns))
+        failed += bool(warns)
+
+        if not (settings.demo_mode or a.order_test):
+            print(f"{SKIP} Пробный ордер на боевом счёте не выставляется (принудительно: --order-test)")
+            return failed
+        sym = a.symbol or next(s for s in ("XRPUSDT", "DOGEUSDT", "ADAUSDT", *ins) if s in ins)
+        i = ins[sym]
+        bid, _ = await client.top(sym)
+        price = i.floor_price(bid * 0.8)                         # на 20% ниже рынка: не исполнится
+        qty = max(i.min_qty, i.ceil_qty(max(i.min_notional, 5.0) * 1.2 / price))
+        print(f"\nПробный ордер: BUY {sym} x {i.fmt_qty(qty)} лимит @ {i.fmt_price(price)} "
+              f"(рынок {bid:g}, номинал {qty * price:.2f} USDT)")
+        oid = await client.place_limit(sym, "BUY", qty, price)
+        print(f"{OK} Ордер принят, id {oid}")
+        info = await client.order(sym, oid)
+        print(f"{OK if info.is_open else BAD} Статус {info.status}, исполнено {info.filled_qty:g}")
+        opened = [o.order_id for o in await client.open_orders(sym)]
+        print(f"{OK if oid in opened else BAD} Ордер виден в списке открытых")
+        await client.cancel(sym, oid)
+        info = await client.order(sym, oid)
+        print(f"{OK if info.status == 'CANCELED' else BAD} Отмена: статус {info.status}")
+        failed += info.status != "CANCELED" or info.filled_qty > 0
+        return failed
+    except ExchangeError as e:
+        print(f"{BAD} Ошибка биржи: {e}")
+        return failed + 1
     finally:
-        await rest.close()
-    print("ИТОГ:", "все проверки пройдены" if ok else "ЕСТЬ ОШИБКИ")
-    return 0 if ok else 1
+        await client.close()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exchange", choices=["bingx", "binance"], default=None)
+    ap.add_argument("--deposit", type=float, default=None, help="депозит для проверки лотов (по умолчанию из params.yaml)")
+    ap.add_argument("--symbol", default=None, help="инструмент для пробного ордера")
+    ap.add_argument("--order-test", action="store_true", help="выставить пробный ордер и на боевом счёте")
+    ap.add_argument("--params", default=None)
+    failed = asyncio.run(run(ap.parse_args()))
+    print("\nИТОГ: " + ("всё в порядке" if not failed else f"проблем: {failed}"))
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--trade", action="store_true")
-    logging.basicConfig(level=logging.WARNING, stream=sys.stdout)
-    sys.exit(asyncio.run(main(ap.parse_args().trade)))
+    main()

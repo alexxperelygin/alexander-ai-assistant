@@ -8,6 +8,8 @@ import yaml
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from portfolio.config import PortfolioCfg
+
 ROOT = Path(__file__).resolve().parent.parent
 
 REST_MAINNET = "https://fapi.binance.com"
@@ -22,7 +24,11 @@ class Settings(BaseSettings):
 
     binance_api_key: str = ""
     binance_api_secret: str = ""
-    testnet: bool = True
+    bingx_api_key: str = ""
+    bingx_api_secret: str = ""
+    exchange: Literal["bingx", "binance"] = "bingx"   # биржа портфельного раннера по умолчанию
+    demo_mode: bool = True      # портфель: True -> BingX VST / Binance Testnet, реальные деньги не затрагиваются
+    testnet: bool = True        # 1s-скальпер (main.py): только тестнет или paper
     mode: Literal["paper", "exchange"] = "paper"
     live_confirm: str = ""
 
@@ -30,8 +36,26 @@ class Settings(BaseSettings):
         if self.mode == "exchange":
             if not self.binance_api_key or not self.binance_api_secret:
                 raise SystemExit("MODE=exchange требует BINANCE_API_KEY и BINANCE_API_SECRET в .env")
-            if not self.testnet and self.live_confirm != LIVE_PHRASE:
-                raise SystemExit(f"Боевой режим заблокирован: задайте LIVE_CONFIRM={LIVE_PHRASE} в .env")
+            if not self.testnet:
+                raise SystemExit(
+                    "Боевой запуск 1s-скальпера отключён: на розничных комиссиях стратегия убыточна "
+                    "(docs/audit_2026-12-20.md). Доступны MODE=paper и TESTNET=True. "
+                    "Для реальной торговли используйте портфель: python run_portfolio.py")
+
+    def keys_for(self, exchange: str) -> tuple[str, str]:
+        return (self.bingx_api_key, self.bingx_api_secret) if exchange == "bingx" else \
+               (self.binance_api_key, self.binance_api_secret)
+
+    def validate_portfolio(self, exchange: str, paper: bool) -> None:
+        """Портфельный раннер: бумажный режим не требует ключей; боевой — только с явным подтверждением."""
+        if paper:
+            return
+        key, secret = self.keys_for(exchange)
+        if not key or not secret:
+            raise SystemExit(f"Нужны {exchange.upper()}_API_KEY и {exchange.upper()}_API_SECRET в .env "
+                             "(или запустите с --paper: симуляция без ключей)")
+        if not self.demo_mode and self.live_confirm != LIVE_PHRASE:
+            raise SystemExit(f"Боевой режим заблокирован: DEMO_MODE=False требует LIVE_CONFIRM={LIVE_PHRASE} в .env")
 
     @property
     def rest_base(self) -> str:
@@ -115,6 +139,7 @@ class Params(BaseModel):
     risk: RiskCfg = RiskCfg()
     rate_limits: RateCfg = RateCfg()
     storage: StorageCfg = StorageCfg()
+    portfolio: PortfolioCfg = PortfolioCfg()
 
     @field_validator("symbols")
     @classmethod

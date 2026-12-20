@@ -11,7 +11,7 @@ TRADE_COLS = ["run_id", "symbol", "side", "mode", "qty", "entry_ts", "entry_pric
 
 
 class TradeLog:
-    def __init__(self, directory: Path, run_id: str, name: str = "trades"):
+    def __init__(self, directory: Path, run_id: str, name: str = "trades", csv_cols: list[str] | None = None):
         directory.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id
         self.db = sqlite3.connect(directory / f"{name}.sqlite")
@@ -25,7 +25,7 @@ class TradeLog:
         self._csv_f = self.csv_path.open("a", newline="")
         self._csv = csv.writer(self._csv_f)
         if new:
-            self._csv.writerow(TRADE_COLS)
+            self._csv.writerow(csv_cols or TRADE_COLS)
         self.trades: list[dict] = []
 
     def trade(self, **t) -> None:

@@ -11,7 +11,8 @@ DAY_MS = 86_400_000
 
 class KillSwitch:
     def __init__(self, state_path: Path | None, *, max_drawdown_pct: float, max_consecutive_losses: int,
-                 daily_loss_limit_pct: float):
+                 daily_loss_limit_pct: float, trailing: bool = False):
+        self.trailing = trailing                     # True: просадка считается от максимума капитала
         self.path = state_path
         self.max_dd = max_drawdown_pct
         self.max_losses = max_consecutive_losses
@@ -64,6 +65,9 @@ class KillSwitch:
 
     def on_equity(self, equity: float, now_ms: int) -> None:
         if self.reference_equity is None:
+            self.reference_equity = equity
+            self._save()
+        elif self.trailing and equity > self.reference_equity:
             self.reference_equity = equity
             self._save()
         self._roll_day(now_ms, equity)

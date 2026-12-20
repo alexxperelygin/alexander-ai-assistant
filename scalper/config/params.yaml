@@ -55,3 +55,27 @@ rate_limits:
 
 storage:
   dir: data
+
+# ---------------------------------------------------------------------------------------------
+# Портфель Тренд + Керри (run_portfolio.py). 1s-скальпер выше в бою не используется.
+portfolio:
+  universe: [BTCUSDT, ETHUSDT, SOLUSDT, BNBUSDT, XRPUSDT, DOGEUSDT, ADAUSDT, AVAXUSDT, LINKUSDT, LTCUSDT]
+  start_equity: 170            # для бэктеста и режима --paper
+  gross_leverage: 2.0          # потолок: сумма |позиций| / капитал при полностью занятых слотах
+  target_vol: 0.10             # потолок ожидаемой годовой волатильности портфеля; null = выключить (см. README)
+  exchange_leverage: 5         # плечо на бирже (размер залога); на риск портфеля не влияет
+  margin_mode: CROSSED
+  n_trend: 4                   # слотов тренда
+  n_carry: 2                   # слотов керри на каждую сторону (2 лонга + 2 шорта)
+  trend_min_score: 0.6         # 4 правила из 5 согласны
+  vol_scaling: true
+  rebalance_band: 0.25         # не трогать позицию при отклонении < 25% её размера
+  rebalance_utc: "00:05"
+  limit_wait_s: 45             # ожидание лимитного ордера до замены рыночным
+  check_interval_s: 60
+  mmr: 0.01
+  max_margin_usage_pct: 60     # начальная маржа / капитал; выше — веса урезаются
+  max_margin_ratio: 0.5        # поддерживающая маржа / капитал; выше — аварийное закрытие
+  min_liq_distance_pct: 10     # ближе к ликвидации — аварийное закрытие
+  max_drawdown_pct: 25         # Kill-Switch
+  kill_from_peak: true         # просадка от максимума капитала (false = от стартового депозита)
