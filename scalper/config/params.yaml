@@ -1,0 +1,57 @@
+symbols: [SOLUSDT]
+
+fees:                 # запасные значения; в режиме exchange читаются с биржи
+  maker: 0.0002
+  taker: 0.0005
+
+paper:
+  data_source: mainnet      # mainnet | testnet — откуда брать рыночные данные в paper-режиме
+  start_equity: 170.0
+  latency_ms: 60            # имитация задержки до биржи
+  slippage_ticks: 1         # проскальзывание market/stop ордеров
+  maker_fill_on_touch: false  # false = лимитка исполняется только при проходе цены сквозь уровень
+
+strategy:
+  lookback_s: 300           # окно базовой статистики
+  flow_window_s: 5          # окно всплеска потока
+  delta_z_entry: 2.5        # z-score дельты объёма для входа лимиткой
+  delta_z_strong: 4.5       # z-score для входа маркетом (сильный импульс)
+  vol_spike_mult: 2.0       # объём окна / средний объём
+  breakout_window_s: 30     # микро-уровень: экстремум за N секунд до импульса
+  require_breakout: true
+  obi_levels: 10
+  obi_threshold: 0.15       # дисбаланс стакана в сторону сделки (если стакан доступен)
+  atr_bars: 10              # ATR по 30s-барам
+  tp_atr_mult: 1.2
+  sl_atr_mult: 0.8
+
+execution:
+  entry_timeout_s: 3
+  max_hold_s: 90
+  exit_mode: tp_limit       # tp_limit | trailing
+  trailing_callback_pct: 0.1
+  trailing_activation_frac: 0.5
+  cooldown_s: 5
+  cooldown_after_loss_s: 30
+  max_spread_ticks: 3
+  max_book_age_ms: 1500
+  max_feed_latency_ms: 300
+  min_profit_mult: 1.2      # TP >= mult * (комиссии туда-обратно + 2*спред); меньше 1.0 запрещено
+  max_open_positions: 1
+
+risk:
+  leverage: 10
+  margin_mode: ISOLATED
+  risk_per_trade_pct: 2.0
+  max_risk_per_trade_pct: 3.0   # потолок риска, если лот приходится округлять вверх до минимума
+  max_margin_usage_pct: 50
+  max_drawdown_pct: 25
+  max_consecutive_losses: 5
+  daily_loss_limit_pct: 10
+
+rate_limits:
+  orders_per_10s: 50
+  weight_per_min: 1000
+
+storage:
+  dir: data

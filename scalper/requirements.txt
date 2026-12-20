@@ -1,0 +1,9 @@
+aiohttp>=3.9
+orjson>=3.9
+uvloop>=0.19; sys_platform != "win32"
+pydantic>=2.5
+pydantic-settings>=2.1
+PyYAML>=6.0
+numpy>=1.26
+pandas>=2.1
+pytest>=8.0
